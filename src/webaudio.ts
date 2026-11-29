@@ -66,10 +66,18 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
   // destroy(). Everything else in this class is cleaned up manually because
   // it isn't a DOM/timer/observer resource the ban covers.
   private scope = new Scope()
-  // The stop scheduled by stopAt(), while it is still pending. Cleared as soon
-  // as it stops being pending -- either because it fired, or because something
-  // else (an explicit pause, a seek, a rate change) stopped the buffer node
-  // first. `cancel` removes the 'ended' listener and its Scope disposer.
+  // The media time at which playback should stop, while an end point is
+  // pending. This is the source of truth and outlives any single buffer node:
+  // a rate change stops the node and starts a new one, but the end point is
+  // media time, so it stays valid and is re-armed on the new node (its
+  // wall-clock deadline recomputed from the new rate). Cleared when the end
+  // point fires, and on an explicit pause or seek -- which, like the
+  // media-element backend's stopAtPosition, drop it.
+  private stopAtTime: number | null = null
+  // The stop currently armed on a buffer node. Cleared as soon as it stops
+  // being pending -- either because it fired, or because the node was stopped
+  // first (a pause or seek). `cancel` removes the 'ended' listener and its
+  // Scope disposer.
   private scheduledStop: { node: AudioBufferSourceNode; time: number; cancel: () => void } | null = null
 
   constructor(audioContext?: AudioContext) {
@@ -111,6 +119,7 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
     // Tear down the stopAt() 'ended' listener, if any is pending
     this.scope.dispose()
     this.scheduledStop = null
+    this.stopAtTime = null
 
     // Invalidate and abort any in-flight fetch/decode chain
     this.srcGeneration++
@@ -252,6 +261,12 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
     if (this.scheduledStop && this.currentTime < this.scheduledStop.time) {
       this.cancelScheduledStop()
     }
+    // An explicit pause abandons the end point entirely, matching the
+    // media-element backend (its `pause` handler clears stopAtPosition). The
+    // one exception is the pause that finalizes a stop which already fired:
+    // there the stopAt listener has cleared stopAtTime first, in the same
+    // dispatch.
+    this.stopAtTime = null
     this.playbackPosition = this.currentTime
     this.paused = true
     // Clear onended before stopping to prevent spurious 'ended' event
@@ -296,6 +311,9 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
 
     // Only one stop can be pending at a time: this one supersedes any earlier one
     this.cancelScheduledStop()
+    // The end point is media time and outlives the node it's armed on, so a
+    // rate change can re-arm it on the replacement node.
+    this.stopAtTime = timeSeconds
 
     // The stop is scheduled on the AudioContext clock, so convert the remaining
     // media time to real time via the playback rate
@@ -309,10 +327,10 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
       'ended',
       () => {
         // Ignore an 'ended' that isn't this scheduled stop: _pause() cancels the
-        // pending stop before stopping the node, so an explicit pause, a seek or
-        // a rate change lands here with nothing scheduled. (Cancelling during
-        // the node's own 'ended' dispatch would also skip this listener
-        // outright, which is why _pause() spares a stop that already fired.)
+        // pending stop before stopping the node, so an explicit pause or a seek
+        // lands here with nothing scheduled. (Cancelling during the node's own
+        // 'ended' dispatch would also skip this listener outright, which is why
+        // _pause() spares a stop that already fired.)
         const scheduled = this.scheduledStop
         if (scheduled?.node !== currentBufferNode) return
         this.scheduledStop = null
@@ -322,6 +340,9 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
 
         if (currentBufferNode === this.bufferNode) {
           this.bufferNode = null
+          // Clear the end point before pausing: pause() drops it, and this is
+          // the stop it is finalizing, not an outside interruption
+          this.stopAtTime = null
           this.pause()
           // The 'ended' event fires with some latency, so clamp the reported
           // position to the exact stop time
@@ -346,11 +367,23 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
   set playbackRate(value) {
     const changed = value !== this._playbackRate
     const wasPlaying = !this.paused
+    // A pending end point is media time, so it stays valid across a rate
+    // change: only the node carrying it is replaced. _play() below creates a
+    // new node and a fresh wall-clock deadline, recomputed from the new rate.
+    const pendingEnd = wasPlaying ? this.stopAtTime : null
     if (wasPlaying) this._pause()
     this._playbackRate = value
     // _play() starts a new buffer node at the new rate; while paused, the
     // next _play() does
-    if (wasPlaying) this._play()
+    if (wasPlaying) {
+      this._play()
+      // A rate of 0 freezes the media clock, so there is no wall-clock
+      // deadline to reach; the end point is dropped rather than divided by 0.
+      if (pendingEnd != null) {
+        if (value > 0) this.stopAt(pendingEnd)
+        else this.stopAtTime = null
+      }
+    }
 
     // Like an HTMLMediaElement, report a change of rate: Player's
     // playback-rate state is only updated from this event
@@ -365,6 +398,13 @@ class WebAudioPlayer extends EventEmitter<WebAudioPlayerEvents> {
   set currentTime(value) {
     const wasPlaying = !this.paused
 
+    // A seek abandons a pending end point, matching the media-element backend
+    // (WaveSurfer.setTime clears stopAtPosition). If the node is playing it is
+    // stopped by _pause() below; if it is already paused, cancel here.
+    if (!wasPlaying) {
+      this.cancelScheduledStop()
+      this.stopAtTime = null
+    }
     if (wasPlaying) this._pause()
     this.playbackPosition = value
     if (wasPlaying) this._play()

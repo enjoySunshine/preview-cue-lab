@@ -648,6 +648,146 @@ describe('rate and mute events', () => {
     expect(onRateChange).toHaveBeenCalledTimes(1)
   })
 
+  describe('a rate change while playing carries the pending stop over to the new node', () => {
+    // The buffer is 10s long and the stop is media time 4s. The user's report:
+    // at wall clock 1s / media 1s the rate is turned from 1x to 2x. The stop
+    // must stay at media 4s -- 1.5s of wall clock after the turn -- and both
+    // the WebAudio buffer and the media element must go silent there, instead
+    // of the buffer playing out to 10s.
+    test('keeps stopping at the same media time instead of playing to the end', () => {
+      const { audioContext, bufferSource } = createMockAudioContext()
+      const player = new WebAudioPlayer(audioContext)
+      ;(player as any).buffer = createMockBuffer(10)
+
+      audioContext.currentTime = 100
+      player.play()
+      player.stopAt(4)
+
+      // 1s of wall clock at 1x -> media 1s
+      audioContext.currentTime = 101
+      player.playbackRate = 2
+
+      // The old node was stopped and a new one started at media 1s; the stop is
+      // re-armed on the new node, 1.5s of wall clock ahead at 2x.
+      expect(bufferSource.stop).toHaveBeenLastCalledWith(102.5)
+
+      // At wall clock 102, media time is 1 + (102 - 101) * 2 = 3s, not 4s:
+      // the re-armed stop is still pending
+      audioContext.currentTime = 102
+      expect(player.currentTime).toBe(3)
+      expect(player.paused).toBe(false)
+    })
+
+    test('the re-armed stop still finalizes: position clamps to the end point and playback pauses', () => {
+      const { audioContext, dispatchEnded } = createMockAudioContext()
+      const player = new WebAudioPlayer(audioContext)
+      ;(player as any).buffer = createMockBuffer(10)
+
+      audioContext.currentTime = 100
+      player.play()
+      player.stopAt(4)
+
+      audioContext.currentTime = 101
+      player.playbackRate = 2
+
+      // stopAt() scheduled the new node to stop at wall clock 102.5; the
+      // node's 'ended' event arrives a hair later
+      audioContext.currentTime = 102.53
+      dispatchEnded()
+
+      expect(player.paused).toBe(true)
+      expect(player.currentTime).toBe(4)
+    })
+
+    test('an end point changed after the rate change uses the new node and the new rate', () => {
+      const { audioContext, bufferSource, dispatchEnded } = createMockAudioContext()
+      const player = new WebAudioPlayer(audioContext)
+      ;(player as any).buffer = createMockBuffer(10)
+
+      audioContext.currentTime = 100
+      player.play()
+
+      // Turn the rate to 2x one second in (wall clock 101 -> media 1s)
+      audioContext.currentTime = 101
+      player.playbackRate = 2
+
+      // End point 6 is 5s of media ahead, i.e. 2.5s of wall clock at 2x
+      player.stopAt(6)
+      expect(bufferSource.stop).toHaveBeenLastCalledWith(103.5)
+
+      audioContext.currentTime = 103.52
+      dispatchEnded()
+      expect(player.currentTime).toBe(6)
+      expect(player.paused).toBe(true)
+    })
+
+    test('setting the rate while paused leaves no stop scheduled', () => {
+      const { audioContext, bufferSource } = createMockAudioContext()
+      const player = new WebAudioPlayer(audioContext)
+      ;(player as any).buffer = createMockBuffer(10)
+
+      // Playing, stop at 4, then the user pauses before 4 -- that drops the
+      // end point, like an HTMLMediaElement losing its play(start, end)
+      audioContext.currentTime = 100
+      player.play()
+      player.stopAt(4)
+      audioContext.currentTime = 101
+      player.pause()
+
+      const scheduledStops = bufferSource.stop.mock.calls.filter((call) => call.length > 0)
+      player.playbackRate = 2
+      expect(bufferSource.stop.mock.calls.filter((call) => call.length > 0)).toHaveLength(scheduledStops.length)
+      expect(player.currentTime).toBe(1)
+      expect(player.paused).toBe(true)
+    })
+
+    test('a paused rate change does not resurrect a stop the next play() did not ask for', () => {
+      const { audioContext, bufferSource } = createMockAudioContext()
+      const player = new WebAudioPlayer(audioContext)
+      ;(player as any).buffer = createMockBuffer(10)
+
+      audioContext.currentTime = 100
+      player.play()
+      player.stopAt(4)
+      audioContext.currentTime = 101
+      player.pause()
+      player.playbackRate = 2
+      audioContext.currentTime = 102
+      player.play()
+
+      // The new node plays on to the end of the file
+      audioContext.currentTime = 106
+      expect(player.currentTime).toBe(9)
+      expect(bufferSource.stop).not.toHaveBeenCalledWith(102)
+    })
+
+    test('a seek while playing drops the end point, like the media-element backend', () => {
+      const { audioContext, bufferSource } = createMockAudioContext()
+      const player = new WebAudioPlayer(audioContext)
+      ;(player as any).buffer = createMockBuffer(10)
+
+      audioContext.currentTime = 100
+      player.play()
+      player.stopAt(4)
+
+      // The user seeks to 1s; WaveSurfer.setTime() clears stopAtPosition for
+      // the media-element backend, so the seek must drop the WebAudio end point
+      audioContext.currentTime = 101
+      player.currentTime = 1
+
+      // A rate change re-creates the node, so stop() is called again -- but
+      // with no scheduled deadline. The end point must not be re-armed.
+      player.playbackRate = 2
+      const scheduledStops = bufferSource.stop.mock.calls.filter((call) => call.length > 0)
+      expect(scheduledStops).toHaveLength(1) // only the original stopAt(4)
+
+      // Playback runs on past media 4 without stopping
+      audioContext.currentTime = 103
+      expect(player.currentTime).toBe(5)
+      expect(player.paused).toBe(false)
+    })
+  })
+
   test('changing muted emits volumechange, and setting the same value does not', () => {
     const { audioContext } = createMockAudioContext()
     const player = new WebAudioPlayer(audioContext)

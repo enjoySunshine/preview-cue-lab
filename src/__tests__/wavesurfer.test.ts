@@ -1236,3 +1236,175 @@ describe('replacePeaks (internal live-preview render path)', () => {
     }
   })
 })
+
+describe('WebAudio end point survives a playback-rate change', () => {
+  // A controllable AudioContext + buffer node, enough to drive the real
+  // WebAudioPlayer through WaveSurfer's public API. The clock is manual:
+  // tests move `audioContext.currentTime` and dispatch 'ended' on the node
+  // whose stop() was scheduled.
+  const makeControllableAudioContext = () => {
+    const gainNode = { gain: { value: 1 }, connect: jest.fn(), disconnect: jest.fn() }
+    let node: any = null
+    const makeNode = () => {
+      const target = new EventTarget()
+      let onended: (() => void) | null = null
+      const n = {
+        buffer: null,
+        playbackRate: { value: 1 },
+        connect: jest.fn(),
+        disconnect: jest.fn(),
+        start: jest.fn(),
+        stop: jest.fn(),
+        addEventListener: (type: string, fn: EventListener, options?: AddEventListenerOptions) =>
+          target.addEventListener(type, fn, options),
+        removeEventListener: (type: string, fn: EventListener, options?: AddEventListenerOptions) =>
+          target.removeEventListener(type, fn, options),
+        get onended() {
+          return onended
+        },
+        set onended(fn: (() => void) | null) {
+          if (onended) target.removeEventListener('ended', onended)
+          onended = fn
+          if (fn) target.addEventListener('ended', fn)
+        },
+        dispatchEnded: () => target.dispatchEvent(new Event('ended')),
+      }
+      node = n
+      return n
+    }
+    class MockAudioContext {
+      currentTime = 0
+      destination = {}
+      createGain = jest.fn(() => gainNode)
+      createBufferSource = jest.fn(() => makeNode())
+      close = jest.fn(() => Promise.resolve())
+    }
+    return {
+      MockAudioContext,
+      getNode: () => node,
+    }
+  }
+
+  const createWebAudioWs = (ctx: { MockAudioContext: any; getNode: () => any }) => {
+    const originalAudioContext = (globalThis as any).AudioContext
+    ;(globalThis as any).AudioContext = ctx.MockAudioContext
+    const ws = WaveSurfer.create({ container: document.createElement('div'), backend: 'WebAudio' })
+    ;(globalThis as any).AudioContext = originalAudioContext
+    const webAudioPlayer = (ws as any).webAudioPlayer
+    // A 10-second source, like the audition file: stop at 4, 6 seconds left over
+    webAudioPlayer.buffer = { duration: 10, numberOfChannels: 1, getChannelData: () => new Float32Array(0) }
+    ;(webAudioPlayer as any)._duration = undefined
+    const audioContext = (webAudioPlayer as any).audioContext
+    return { ws, webAudioPlayer, audioContext }
+  }
+
+  test('rate 1 -> 2 at media 1s still stops both the buffer at media 4s, not at the file end', async () => {
+    const ctx = makeControllableAudioContext()
+    const { ws, audioContext } = createWebAudioWs(ctx)
+    try {
+      audioContext.currentTime = 0
+      await ws.play(0, 4)
+      expect(ws.isPlaying()).toBe(true)
+
+      // Wall clock 1s, media time 1s: the user turns the knob to 2x
+      audioContext.currentTime = 1
+      expect(ws.getCurrentTime()).toBeCloseTo(1, 6)
+      ws.setPlaybackRate(2)
+
+      // end point 4 is 3s of media away, i.e. 1.5s of wall clock at 2x
+      const node = ctx.getNode()
+      const scheduledStop = node.stop.mock.calls.map((c: unknown[]) => c[0]).filter((w: unknown) => w != null)
+      expect(scheduledStop).toHaveLength(1)
+      expect(scheduledStop[0]).toBeCloseTo(2.5, 6)
+
+      // The scheduled deadline arrives; the buffer's 'ended' fires
+      audioContext.currentTime = 2.5
+      node.dispatchEnded()
+
+      // Both the buffer and the media element are silent at media 4s -- the
+      // buffer does not run on to the 10s end of the file
+      expect(ws.isPlaying()).toBe(false)
+      expect(ws.getCurrentTime()).toBeCloseTo(4, 6)
+    } finally {
+      ws.destroy()
+    }
+  })
+
+  test('with the knob left at 1, both stop at media 4s', async () => {
+    const ctx = makeControllableAudioContext()
+    const { ws, audioContext } = createWebAudioWs(ctx)
+    try {
+      audioContext.currentTime = 0
+      await ws.play(0, 4)
+
+      const node = ctx.getNode()
+      const scheduledStop = node.stop.mock.calls.map((c: unknown[]) => c[0]).filter((w: unknown) => w != null)
+      expect(scheduledStop).toEqual([4])
+
+      audioContext.currentTime = 4
+      node.dispatchEnded()
+
+      expect(ws.isPlaying()).toBe(false)
+      expect(ws.getCurrentTime()).toBeCloseTo(4, 6)
+    } finally {
+      ws.destroy()
+    }
+  })
+
+  test('moving the end point from 4 to 6 at media 2 / rate 2 supersedes the old wall-clock schedule', async () => {
+    const ctx = makeControllableAudioContext()
+    const { ws, audioContext } = createWebAudioWs(ctx)
+    try {
+      audioContext.currentTime = 0
+      await ws.play(0, 4)
+
+      audioContext.currentTime = 1
+      ws.setPlaybackRate(2)
+
+      // Wall clock 1.5 / rate 2 -> media 2s
+      audioContext.currentTime = 1.5
+      expect(ws.getCurrentTime()).toBeCloseTo(2, 6)
+
+      // The segment's end point is edited to 6: 4s of media remain, i.e. 2s of
+      // wall clock. The stop re-armed for 4 (at wall 2.5) must not win.
+      await ws.play(undefined, 6)
+
+      const node = ctx.getNode()
+      const scheduledStops = node.stop.mock.calls.map((c: unknown[]) => c[0]).filter((w: unknown) => w != null)
+      expect(scheduledStops).toHaveLength(2)
+      expect(scheduledStops[1]).toBeCloseTo(3.5, 6)
+
+      audioContext.currentTime = 3.5
+      node.dispatchEnded()
+
+      expect(ws.isPlaying()).toBe(false)
+      expect(ws.getCurrentTime()).toBeCloseTo(6, 6)
+    } finally {
+      ws.destroy()
+    }
+  })
+
+  test('an end point of 10 plays the file to its natural end, and a rate change does not cut it short', async () => {
+    const ctx = makeControllableAudioContext()
+    const { ws, audioContext } = createWebAudioWs(ctx)
+    try {
+      audioContext.currentTime = 0
+      await ws.play(0, 10)
+
+      // The user speeds up to 2x at media 1s; the end point is the file's own
+      // end, so the buffer still plays all the way to 10s of media
+      audioContext.currentTime = 1
+      ws.setPlaybackRate(2)
+
+      // 9s of media remain: 4.5s of wall clock, i.e. until wall clock 5.5
+      const node = ctx.getNode()
+      const scheduledStop = node.stop.mock.calls.map((c: unknown[]) => c[0]).filter((w: unknown) => w != null)
+      expect(scheduledStop).toHaveLength(1)
+      expect(scheduledStop[0]).toBeCloseTo(5.5, 6)
+
+      expect(ws.isPlaying()).toBe(true)
+    } finally {
+      ws.destroy()
+    }
+  })
+})
